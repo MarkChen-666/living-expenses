@@ -1140,10 +1140,16 @@ function resolveCategory(bill) {
   return { category, subcategory, display: subcategory || category };
 }
 
-const APP_VERSION = '3.4.1'; // 更新时递增，用于确认浏览器加载的是最新版本
+const APP_VERSION = '3.5.0'; // 更新时递增，用于确认浏览器加载的是最新版本
 
 // 更新通告：每次发版在数组最前面加一条，version 必须与 APP_VERSION 一致
 const CHANGELOG = [
+  { version: '3.5.0', date: '2026-11-22', items: [
+    '后端连不上时（例如内地网络），可以用密码进入本地模式，照样记账看账',
+    '本地模式记的账先存本机，回到能连服务器的网络会自动补传',
+    '修复断网时新增账单会直接丢失的问题',
+    '登录失败会区分「密码错」和「连不上服务器」',
+  ]},
   { version: '3.4.1', date: '2026-10-31', items: [
     '圆环图卡片改为整行，电脑端改成左边圆环、右边图例，右下角不再空一大块',
     '卡片右上角显示本月分类合计金额',
@@ -1245,13 +1251,33 @@ const STORAGE_NOTE_MIRROR = 'hku_ledger_note_mirror';
 // 离线支持：最近一次成功拉取的账单 + 待上传队列
 const STORAGE_BILLS_CACHE = 'hku_ledger_bills_cache';
 const STORAGE_OFFLINE_QUEUE = 'hku_ledger_offline_queue';
+// 离线进入用的凭据（PBKDF2 派生，不存明文密码），以及待补传的设置改动
+const STORAGE_OFFLINE_IDENTITY = 'hku_ledger_offline_identity';
+const STORAGE_SETTINGS_DIRTY = 'hku_ledger_settings_dirty';
+// 只存在 sessionStorage：手机端点「账单&分析」会整页重载，靠它接回本地模式；
+// 关掉 App 就没了，下次冷启动仍需重新输密码
+const STORAGE_LOCAL_SESSION = 'hku_ledger_local_session';
+
+// true = 后端连不上，当前运行在本地模式（读缓存、记账进队列）
+let offlineMode = false;
 const RATE_CACHE_MS = 5 * 60 * 1000; // 5 minutes
 let rateRefreshTimer = null;
 
 // ==================== SUPABASE INIT ====================
 const SUPABASE_URL = 'https://mjyhbchaugjnxjpdksib.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1qeWhiY2hhdWdqbnhqcGRrc2liIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU3NjM1MjksImV4cCI6MjEwMTMzOTUyOX0._FbBPFybO5eIpu-jkkWNLpolZxWLJ8gs2cvn76tFKJw';
-const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+// 后端不可达时（例如内地网络访问不到 *.supabase.co）请求会一直挂着，
+// 统一加 8 秒超时；超时按「网络错误」处理，走离线分支。
+function fetchWithTimeout(input, init = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(input, { ...init, signal: controller.signal })
+    .finally(() => clearTimeout(timer));
+}
+
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  global: { fetch: fetchWithTimeout },
+});
 
 // ==================== HELPERS ====================
 function $(id) { return document.getElementById(id); }
@@ -1331,11 +1357,22 @@ function getCurrentUser() { return localStorage.getItem(STORAGE_CURRENT); }
 function setCurrentUser(u) { localStorage.setItem(STORAGE_CURRENT, u); }
 
 async function getUserData() {
+  // 已确认处于本地模式时不再请求后端，直接用缓存，避免每次刷新都等超时
+  if (offlineMode) {
+    const cached = readBillsCache();
+    return {
+      bills: cached.bills,
+      settings: cached.settings || getDefaultSettings(),
+      offline: true,
+    };
+  }
+
   const { data: bills, error: billsErr } = await sb
     .from('bills').select('*').order('date', { ascending: false });
   if (billsErr) {
     // 拉取失败（离线 / 网络故障）：回退本地缓存，而不是当成空账本
     console.warn('Failed to load bills, using local cache:', (billsErr && billsErr.message) || billsErr);
+    offlineMode = true;
     const cached = readBillsCache();
     return {
       bills: cached.bills,
@@ -1374,6 +1411,7 @@ async function getUserData() {
     settings = getDefaultSettings();
   }
   writeBillsCache(bills || [], settings);
+  offlineMode = false;
   return { bills: bills || [], settings, offline: false };
 }
 
@@ -1413,6 +1451,116 @@ function displayName(authEmail) {
 function safeParseJSON(raw, fallback) {
   try { const v = JSON.parse(raw); return v == null ? fallback : v; }
   catch { return fallback; }
+}
+
+// ==================== 离线本地模式 ====================
+// 场景：人在内地，*.supabase.co 连不上，但本机缓存着全部账目。
+// 做法：允许用「密码 + 本机 PBKDF2 凭据」进入本地模式，读缓存、记账进队列，恢复连接后自动补传。
+
+function isNetworkError(err) {
+  if (!err) return false;
+  if (err.name === 'AuthRetryableFetchError') return true;
+  const m = String((err && err.message) || err).toLowerCase();
+  return m.includes('failed to fetch')       // Chrome / Edge
+      || m.includes('load failed')           // Safari / iOS
+      || m.includes('networkerror')          // Firefox
+      || m.includes('network error')
+      || m.includes('aborted')               // fetchWithTimeout 超时
+      || m.includes('the internet connection appears to be offline')
+      || m.includes('timed out')
+      || m.includes('timeout');
+}
+
+function bufToHex(buf) {
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function pbkdf2Hex(password, saltHex, iterations) {
+  const salt = new Uint8Array(saltHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, key, 256);
+  return bufToHex(bits);
+}
+
+function readOfflineIdentity() {
+  return safeParseJSON(localStorage.getItem(STORAGE_OFFLINE_IDENTITY), null);
+}
+
+function hasOfflineIdentity(email) {
+  const id = readOfflineIdentity();
+  return !!id && id.email === email;
+}
+
+// 登录成功后记下本机凭据，下次连不上后端时用来离线进入
+async function rememberOfflineCredential(email, password) {
+  try {
+    if (!window.crypto || !crypto.subtle) return;
+    const salt = bufToHex(crypto.getRandomValues(new Uint8Array(16)));
+    const iterations = 150000;
+    const hash = await pbkdf2Hex(password, salt, iterations);
+    localStorage.setItem(STORAGE_OFFLINE_IDENTITY, JSON.stringify({
+      email, salt, hash, iterations, savedAt: Date.now(),
+    }));
+  } catch (e) { console.warn('离线凭据保存失败', e); }
+}
+
+async function verifyOfflinePassword(email, password) {
+  const id = readOfflineIdentity();
+  if (!id || id.email !== email) return false;
+  try {
+    const h = await pbkdf2Hex(password, id.salt, id.iterations || 150000);
+    return h === id.hash;
+  } catch (e) { return false; }
+}
+
+async function enterOfflineMode(email, silent = false) {
+  offlineMode = true;
+  setCurrentUser(email);
+  try { sessionStorage.setItem(STORAGE_LOCAL_SESSION, email); } catch {}
+  await showDashboard();
+  updateOfflineBanner();
+  if (!silent) toast('📴 已进入本地模式，新账目先存在本机');
+}
+
+// 探一下后端到底通不通（有任何 HTTP 响应就算通，401 也算）
+async function backendReachable() {
+  try { await fetchWithTimeout(SUPABASE_URL + '/auth/v1/health', {}, 4000); return true; }
+  catch (e) { return false; }
+}
+
+function markSettingsDirty() {
+  try { localStorage.setItem(mirrorKey(STORAGE_SETTINGS_DIRTY), '1'); } catch {}
+}
+function isSettingsDirty() {
+  return localStorage.getItem(mirrorKey(STORAGE_SETTINGS_DIRTY)) === '1';
+}
+function clearSettingsDirty() {
+  try { localStorage.removeItem(mirrorKey(STORAGE_SETTINGS_DIRTY)); } catch {}
+}
+
+// 静默重连：定时器里用，不弹任何提示
+async function tryReconnect() {
+  if (!offlineMode) return false;
+  offlineMode = false;                 // 允许真正发起请求
+  await getUserData();                 // 连不上会自己把 offlineMode 置回 true
+  if (offlineMode) return false;
+  flushOfflineQueue();
+  return true;
+}
+
+// 点顶部的离线横幅时手动重试一次
+async function retryConnection() {
+  if (!offlineMode && navigator.onLine) return;
+  toast('正在重试连接…');
+  offlineMode = false;          // 先允许真正发起请求
+  await getUserData();          // 仍然连不上会重新置回 offlineMode = true
+  await refreshAll();
+  if (!offlineMode) {
+    toast('✅ 已恢复连接');
+    flushOfflineQueue();
+  }
 }
 
 // ==================== OFFLINE CACHE & QUEUE ====================
@@ -1522,65 +1670,87 @@ function saveDisplayCurrencies(arr) {
   try { localStorage.setItem(STORAGE_DISPLAY_CURRENCIES, JSON.stringify(arr)); } catch {}
 }
 
+// 这三个写云端函数一律不抛异常：拿不到用户或网络失败就返回 false，
+// 由调用方决定「进离线队列」还是「提示重试」。否则断网时 addBill 会直接抛错、账单丢失。
 async function saveBillToCloud(bill) {
-  const { data: { user } } = await sb.auth.getUser();
-  const row = {
-    id: bill.id, user_id: user.id, date: bill.date, amount: bill.amount, currency: bill.currency,
-    payee: bill.payee || '', category: bill.category, subcategory: bill.subcategory || '', note: bill.note || '',
-    created_at: new Date(bill.createdAt || Date.now()).toISOString(),
-  };
-  let { error } = await sb.from('bills').insert(row);
-  // 表里还没加 created_at 列时，去掉它重试，保证记账本身不失败
-  if (error && /created_at|schema cache|column/i.test(error.message || '')) {
-    delete row.created_at;
-    ({ error } = await sb.from('bills').insert(row));
+  try {
+    const { data: { user } } = await sb.auth.getUser();
+    if (!user) return false;
+    const row = {
+      id: bill.id, user_id: user.id, date: bill.date, amount: bill.amount, currency: bill.currency,
+      payee: bill.payee || '', category: bill.category, subcategory: bill.subcategory || '', note: bill.note || '',
+      created_at: new Date(bill.createdAt || Date.now()).toISOString(),
+    };
+    let { error } = await sb.from('bills').insert(row);
+    // 表里还没加 created_at 列时，去掉它重试，保证记账本身不失败
+    if (error && /created_at|schema cache|column/i.test(error.message || '')) {
+      delete row.created_at;
+      ({ error } = await sb.from('bills').insert(row));
+    }
+    if (error) { console.error('Save bill error:', error); return false; }
+    return true;
+  } catch (e) {
+    console.warn('Save bill exception:', e);
+    return false;
   }
-  if (error) { console.error('Save bill error:', error); return false; }
-  return true;
 }
 
 async function deleteBillFromCloud(id) {
-  const { error } = await sb.from('bills').delete().eq('id', id);
-  if (error) { console.error('Delete bill error:', error); toast('⚠️ 删除失败'); return false; }
-  return true;
+  try {
+    const { error } = await sb.from('bills').delete().eq('id', id);
+    if (error) { console.error('Delete bill error:', error); return false; }
+    return true;
+  } catch (e) {
+    console.warn('Delete bill exception:', e);
+    return false;
+  }
 }
 
 async function saveSettingsToCloud(settingsData) {
-  const { data: { user } } = await sb.auth.getUser();
-  const base = {
-    user_id: user.id,
-    default_currency: settingsData.defaultCurrency,
-    monthly_budget: settingsData.monthlyBudget,
-    budget_currency: settingsData.budgetCurrency,
-    display_currencies: JSON.stringify(settingsData.displayCurrencies),
-  };
-  const extended = {
-    ...base,
-    custom_categories: JSON.stringify(settingsData.categories || []),
-    dashboard_note: settingsData.note || '',
-  };
-
-  // 始终写一份本机镜像（按账号隔离），保证数据库未加列时分类/便签也不会丢
+  // 始终写一份本机镜像（按账号隔离），保证断网、或数据库未加列时分类/便签也不会丢
   try {
     localStorage.setItem(mirrorKey(STORAGE_CATEGORY_MIRROR), JSON.stringify(settingsData.categories || []));
     localStorage.setItem(mirrorKey(STORAGE_NOTE_MIRROR), settingsData.note || '');
   } catch {}
 
-  let { error } = await sb.from('user_settings').upsert(extended, { onConflict: 'user_id' });
+  try {
+    const { data: { user } } = await sb.auth.getUser();
+    if (!user) return false;
 
-  // 新列不存在时（Supabase 报 schema cache / column 错误），退回只写原有的四个字段
-  if (error && /custom_categories|dashboard_note|schema cache|column/i.test(error.message || '')) {
-    const retry = await sb.from('user_settings').upsert(base, { onConflict: 'user_id' });
-    if (retry.error) { console.error('Save settings error:', retry.error); return false; }
-    console.warn('custom_categories / dashboard_note 列不存在，已降级为仅本机保存');
-    if (!window.__localOnlyWarned) {
-      window.__localOnlyWarned = true;
-      toast('ℹ️ 分类和便签暂时只保存在本机（数据库还没加列）');
+    const base = {
+      user_id: user.id,
+      default_currency: settingsData.defaultCurrency,
+      monthly_budget: settingsData.monthlyBudget,
+      budget_currency: settingsData.budgetCurrency,
+      display_currencies: JSON.stringify(settingsData.displayCurrencies),
+    };
+    const extended = {
+      ...base,
+      custom_categories: JSON.stringify(settingsData.categories || []),
+      dashboard_note: settingsData.note || '',
+    };
+
+    let { error } = await sb.from('user_settings').upsert(extended, { onConflict: 'user_id' });
+
+    // 新列不存在时（Supabase 报 schema cache / column 错误），退回只写原有的四个字段
+    if (error && /custom_categories|dashboard_note|schema cache|column/i.test(error.message || '')) {
+      const retry = await sb.from('user_settings').upsert(base, { onConflict: 'user_id' });
+      if (retry.error) { console.error('Save settings error:', retry.error); return false; }
+      console.warn('custom_categories / dashboard_note 列不存在，已降级为仅本机保存');
+      if (!window.__localOnlyWarned) {
+        window.__localOnlyWarned = true;
+        toast('ℹ️ 分类和便签暂时只保存在本机（数据库还没加列）');
+      }
+      clearSettingsDirty();
+      return 'local';
     }
-    return 'local';
+    if (error) { console.error('Save settings error:', error); return false; }
+    clearSettingsDirty();
+    return true;
+  } catch (e) {
+    console.warn('Save settings exception:', e);
+    return false;
   }
-  if (error) { console.error('Save settings error:', error); return false; }
-  return true;
 }
 
 // ==================== EXCHANGE RATES ====================
@@ -1703,16 +1873,41 @@ async function handleLogin() {
   if (!raw || !pass) { errEl.textContent = '请填写用户名和密码'; errEl.style.display = 'block'; return; }
 
   const email = toAuthEmail(raw);
-  const { data, error } = await sb.auth.signInWithPassword({ email, password: pass });
+  errEl.style.display = 'none';
+
+  let error = null;
+  try {
+    ({ error } = await sb.auth.signInWithPassword({ email, password: pass }));
+  } catch (e) {
+    error = e;
+  }
+
   if (error) {
-    if (error.message.includes('Invalid')) errEl.textContent = '用户名或密码错误';
-    else if (error.message.includes('Email not confirmed')) errEl.textContent = '请先验证邮箱';
-    else errEl.textContent = '登录失败：' + error.message;
+    if (isNetworkError(error)) {
+      // 连不上后端：本机存过这个账号的凭据、且密码对得上 → 进本地模式
+      if (await verifyOfflinePassword(email, pass)) {
+        await enterOfflineMode(email);
+        return;
+      }
+      errEl.textContent = hasOfflineIdentity(email)
+        ? '连不上服务器，且密码与本机记录的离线凭据不符'
+        : '连不上服务器（当前网络可能无法访问该服务），本机也没有这个账号的离线副本';
+    } else if (String(error.message || '').includes('Invalid')) {
+      errEl.textContent = '用户名或密码错误';
+    } else if (String(error.message || '').includes('Email not confirmed')) {
+      errEl.textContent = '请先验证邮箱';
+    } else {
+      errEl.textContent = '登录失败：' + error.message;
+    }
     errEl.style.display = 'block';
     return;
   }
 
   errEl.style.display = 'none';
+  offlineMode = false;
+  try { sessionStorage.removeItem(STORAGE_LOCAL_SESSION); } catch {}
+  // 记下本机凭据，下次连不上后端时可以离线进入（不阻塞登录）
+  rememberOfflineCredential(email, pass);
   setCurrentUser(email);
   showDashboard();
 }
@@ -1755,7 +1950,9 @@ async function handleRegister() {
 
 async function handleLogout() {
   if (rateRefreshTimer) { clearInterval(rateRefreshTimer); rateRefreshTimer = null; }
-  await sb.auth.signOut();
+  try { await sb.auth.signOut(); } catch (e) { console.warn('signOut 失败（多半是断网）', e); }
+  offlineMode = false;
+  try { sessionStorage.removeItem(STORAGE_LOCAL_SESSION); } catch {}
   localStorage.removeItem(STORAGE_CURRENT);
   hide($('dashboard'));
   show($('authPage'));
@@ -1791,6 +1988,8 @@ async function showDashboard() {
   if (rateRefreshTimer) clearInterval(rateRefreshTimer);
   rateRefreshTimer = setInterval(async () => {
     console.log('Auto-refreshing exchange rates...');
+    // 本地模式下每个周期静默试一次重连，回到有网的环境能自动恢复
+    if (offlineMode) await tryReconnect();
     rateData = await fetchRates(true);
     updateRateUI();
     refreshAll();
@@ -1885,15 +2084,18 @@ let flushingQueue = false;
 
 // 联网后把离线记的账逐条补传（id 是客户端生成的 UUID，upsert 天然幂等）
 async function flushOfflineQueue() {
-  if (flushingQueue || !navigator.onLine) return;
+  if (flushingQueue || !navigator.onLine || offlineMode) return;
   const q = readOfflineQueue();
-  if (!q.length) return;
+  const settingsPending = isSettingsDirty();
+  if (!q.length && !settingsPending) return;
 
   flushingQueue = true;
   let synced = 0, failed = 0;
   try {
     const { data: { user } } = await sb.auth.getUser();
     if (user) {
+      // 离线期间改过的分类 / 便签，顺带补传
+      if (settingsPending && currentSettings) await saveSettingsToCloud(currentSettings);
       for (const bill of q) {
         const row = {
           id: bill.id, user_id: user.id, date: bill.date, amount: bill.amount,
@@ -1926,17 +2128,28 @@ function updateOfflineBanner() {
   const el = $('offlineBanner');
   if (!el) return;
   const pending = readOfflineQueue().length;
-  const offline = !navigator.onLine;
-  if (!offline && !pending) { el.style.display = 'none'; return; }
+  // offlineMode 是「后端连不上」，navigator.onLine 只是「没连任何网络」——
+  // 内地网络下前者为真、后者为假，所以两个都要看
+  const offline = offlineMode || !navigator.onLine;
+  if (!offline && !pending) { el.style.display = 'none'; el.onclick = null; return; }
   const parts = [];
-  if (offline) parts.push('📴 离线模式');
+  if (offlineMode) parts.push('📴 本地模式');
+  else if (!navigator.onLine) parts.push('📴 离线模式');
   if (pending) parts.push(`${pending} 条待同步`);
+  if (offline) parts.push('点击重试');
   const txt = $('offlineText');
   if (txt) txt.textContent = parts.join(' · ');
   el.style.display = '';
+  el.style.cursor = offline ? 'pointer' : '';
+  el.title = offline ? '点击重新连接服务器' : '';
+  el.onclick = offline ? retryConnection : null;
 }
 
-window.addEventListener('online', () => { updateOfflineBanner(); flushOfflineQueue(); });
+window.addEventListener('online', () => {
+  updateOfflineBanner();
+  // 本地模式下来网了，要先真正连一次后端再补传，否则 flush 会被 offlineMode 挡掉
+  if (offlineMode) tryReconnect(); else flushOfflineQueue();
+});
 window.addEventListener('offline', () => updateOfflineBanner());
 
 function updateRateUI() {
@@ -2350,7 +2563,11 @@ async function addBill() {
   if (!added.ok) { toast('⚠️ ' + added.reason); return; }
   if (added.created) {
     const saved = await saveSettingsToCloud(currentSettings);
-    if (saved === false) { toast('⚠️ 分类保存失败，请检查网络后重试'); return; }
+    if (saved === false) {
+      // 本地模式：新分类已经进了内存和本机镜像，先记账，联网后再补传设置
+      if (offlineMode || !navigator.onLine) markSettingsDirty();
+      else { toast('⚠️ 分类保存失败，请检查网络后重试'); return; }
+    }
     renderCategoryPickers();
   }
 
@@ -2367,8 +2584,9 @@ async function addBill() {
   };
 
   // 在线 → 直接写云端；离线或写入失败 → 进本地队列，联网后自动补传
+  // 本地模式下直接入队，不然每记一笔都要白等一次请求超时
   let savedToCloud = false;
-  if (navigator.onLine) savedToCloud = await saveBillToCloud(bill);
+  if (!offlineMode && navigator.onLine) savedToCloud = await saveBillToCloud(bill);
   if (!savedToCloud) enqueueOfflineBill(bill);
 
   // Reset form
@@ -2387,8 +2605,9 @@ async function addBill() {
 }
 
 async function deleteBill(id) {
+  if (offlineMode) { toast('📴 本地模式下暂不能删除，联网后再试'); return; }
   if (!confirm('确定删除这笔账单吗？')) return;
-  if (!(await deleteBillFromCloud(id))) return;
+  if (!(await deleteBillFromCloud(id))) { toast('⚠️ 删除失败，请检查网络'); return; }
   populateMonthFilter();
   refreshAll();
   toast('🗑️ 账单已删除');
@@ -2960,8 +3179,9 @@ function resetBillFilters() {
 }
 
 async function deleteBillFromAnalysis(id) {
+  if (offlineMode) { toast('📴 本地模式下暂不能删除，联网后再试'); return; }
   if (!confirm('确定删除这笔账单吗？')) return;
-  if (!(await deleteBillFromCloud(id))) return;
+  if (!(await deleteBillFromCloud(id))) { toast('⚠️ 删除失败，请检查网络'); return; }
   renderBillAnalysis();
   toast('🗑️ 账单已删除');
 }
@@ -3005,11 +3225,15 @@ async function init() {
 
   // Route: ?view=bills → bill analysis page
   if (window.location.search.includes('view=bills')) {
-    if (!session) {
+    const localEmailBills = sessionStorage.getItem(STORAGE_LOCAL_SESSION);
+    if (!session && !localEmailBills) {
       window.location.href = window.location.pathname;
       return;
     }
-    currentUser = session.user.email;
+    // 本地模式下没有 Supabase 会话，用 sessionStorage 里记的账号继续，数据走本机缓存
+    offlineMode = !session;
+    currentUser = session ? session.user.email : localEmailBills;
+    setCurrentUser(currentUser);
     rateData = await fetchRates();
     // 直接进入分析页时也要先把 settings 拉回来，否则分类筛选是空的
     const ud = await getUserData();
@@ -3025,6 +3249,17 @@ async function init() {
     setCurrentUser(currentUser);
     await showDashboard();
     return;
+  }
+
+  // 没有 Supabase 会话：如果上一次是用密码进入的本地模式，且后端仍然连不上，
+  // 直接接回本地模式。手机端切「账单&分析」会整页重载，不接回就会被弹回登录页。
+  const localEmail = sessionStorage.getItem(STORAGE_LOCAL_SESSION);
+  if (localEmail && hasOfflineIdentity(localEmail)) {
+    if (!(await backendReachable())) {
+      await enterOfflineMode(localEmail, true);
+      return;
+    }
+    try { sessionStorage.removeItem(STORAGE_LOCAL_SESSION); } catch {}
   }
 
   // Show auth page
