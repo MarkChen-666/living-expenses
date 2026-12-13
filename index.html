@@ -145,6 +145,37 @@ body {
 .cl-ver-date { font-size: 11.5px; color: var(--text-muted); }
 .cl-ver-list { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.65; color: var(--text-secondary); }
 .nav-right { display: flex; align-items: center; gap: 14px; }
+
+/* 导航栏结算币种切换 */
+.cur-wrap { position: relative; display: inline-flex; }
+.cur-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 5px 10px; border-radius: 999px;
+  border: 1.5px solid var(--border); background: var(--surface);
+  color: var(--text); font: inherit; font-size: 13px; font-weight: 700;
+  cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums;
+  transition: border-color .15s, color .15s;
+}
+.cur-btn:hover { border-color: var(--primary); color: var(--primary); }
+.cur-caret { font-size: 9px; color: var(--text-muted); }
+.cur-menu {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 220;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: var(--shadow-lg);
+  padding: 6px; width: 264px; max-height: 62vh; overflow-y: auto;
+  display: grid; grid-template-columns: 1fr 1fr; gap: 2px;
+}
+.cur-item {
+  display: flex; align-items: baseline; gap: 6px;
+  padding: 8px 9px; border-radius: 8px; cursor: pointer;
+  border: none; background: transparent; text-align: left;
+  font-family: inherit; font-size: 13px; color: var(--text);
+}
+.cur-item:hover { background: var(--bg); }
+.cur-item.active { background: var(--primary-light); color: var(--primary); font-weight: 700; }
+.cur-item .sym { font-weight: 700; min-width: 34px; }
+.cur-item .code { font-size: 11px; color: var(--text-muted); }
+.cur-item.active .code { color: var(--primary); }
 .nav-right .user-info { font-size: 14px; color: var(--text-secondary); }
 .nav-right .monthly-total { font-weight: 700; color: var(--primary); font-size: 15px; }
 
@@ -772,7 +803,7 @@ body, .auth-page, .bill-analysis { min-height: 100vh; min-height: 100dvh; }
         <input type="password" id="regPass2" placeholder="再次输入密码">
       </div>
       <div class="form-group">
-        <label>💰 默认显示货币</label>
+        <label>💰 默认记账货币</label>
         <select id="regCurrency">
           <option value="HKD">HKD 港元 🇭🇰</option>
           <option value="CNY">CNY 人民币 🇨🇳</option>
@@ -823,6 +854,13 @@ body, .auth-page, .bill-analysis { min-height: 100vh; min-height: 100dvh; }
       <span class="ver-badge" id="verBadge" title="查看更新历史" onclick="openChangelogHistory()"></span>
     </div>
     <div class="nav-right">
+      <span class="cur-wrap">
+        <button class="cur-btn" id="navCurrencyBtn" onclick="toggleCurrencyMenu(event)"
+                title="切换全站结算币种">
+          <span id="navCurrencyLabel">HK$</span><span class="cur-caret">▾</span>
+        </button>
+        <div class="cur-menu" id="curMenu" style="display:none"></div>
+      </span>
       <span class="monthly-total" id="navMonthTotal">本月 --</span>
       <span class="user-info" id="navUser"></span>
       <button class="btn btn-sm btn-outline" onclick="openBillAnalysis()">📋 账单分析</button>
@@ -1067,8 +1105,9 @@ body, .auth-page, .bill-analysis { min-height: 100vh; min-height: 100dvh; }
   <div class="modal">
     <h2>⚙️ 账户设置</h2>
     <div class="form-group">
-      <label>💰 默认显示货币</label>
+      <label>💰 默认记账货币</label>
       <select id="setCurrency"></select>
+      <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">记账表单默认选中的币种；想切全站结算币种，点导航栏上的币种按钮。</div>
       <div style="font-size:12px;color:var(--text-muted);margin-top:4px">用于汇总换算和汇率显示</div>
     </div>
     <div style="border-top:1px solid var(--border);padding-top:16px;margin-top:8px">
@@ -1140,10 +1179,16 @@ function resolveCategory(bill) {
   return { category, subcategory, display: subcategory || category };
 }
 
-const APP_VERSION = '3.5.0'; // 更新时递增，用于确认浏览器加载的是最新版本
+const APP_VERSION = '3.6.0'; // 更新时递增，用于确认浏览器加载的是最新版本
 
 // 更新通告：每次发版在数组最前面加一条，version 必须与 APP_VERSION 一致
 const CHANGELOG = [
+  { version: '3.6.0', date: '2026-12-13', items: [
+    '导航栏新增结算币种按钮，全站金额按所选币种换算显示',
+    '切换币种不会改动预算数字，只按汇率换算显示，来回切也不会越换越偏',
+    '记账表单的默认币种跟着切换',
+    '多设备同步需要数据库加 display_currency 列，没加则只在本机生效',
+  ]},
   { version: '3.5.0', date: '2026-11-22', items: [
     '后端连不上时（例如内地网络），可以用密码进入本地模式，照样记账看账',
     '本地模式记的账先存本机，回到能连服务器的网络会自动补传',
@@ -1254,6 +1299,8 @@ const STORAGE_OFFLINE_QUEUE = 'hku_ledger_offline_queue';
 // 离线进入用的凭据（PBKDF2 派生，不存明文密码），以及待补传的设置改动
 const STORAGE_OFFLINE_IDENTITY = 'hku_ledger_offline_identity';
 const STORAGE_SETTINGS_DIRTY = 'hku_ledger_settings_dirty';
+// 结算币种的本机镜像：云端 display_currency 列还没加时，至少本机记得住
+const STORAGE_DISPLAY_CURRENCY = 'hku_ledger_display_currency';
 // 只存在 sessionStorage：手机端点「账单&分析」会整页重载，靠它接回本地模式；
 // 关掉 App 就没了，下次冷启动仍需重新输密码
 const STORAGE_LOCAL_SESSION = 'hku_ledger_local_session';
@@ -1403,6 +1450,10 @@ async function getUserData() {
       defaultCurrency: settingsRow.default_currency,
       monthlyBudget: settingsRow.monthly_budget,
       budgetCurrency: settingsRow.budget_currency,
+      // 数据库还没加 display_currency 列时，回退到本机镜像，再回退到预算币种
+      displayCurrency: settingsRow.display_currency
+        || localStorage.getItem(mirrorKey(STORAGE_DISPLAY_CURRENCY))
+        || settingsRow.budget_currency,
       displayCurrencies: safeParseJSON(settingsRow.display_currencies, [...DEFAULT_DISPLAY_CURRENCIES]),
       categories: cats,
       note: note || '',
@@ -1420,6 +1471,7 @@ function getDefaultSettings() {
     defaultCurrency: 'HKD',
     monthlyBudget: 0,
     budgetCurrency: 'HKD',
+    displayCurrency: 'HKD',   // 全站结算/展示币种
     displayCurrencies: [...DEFAULT_DISPLAY_CURRENCIES],
     // null = 从未初始化（需要从历史账单种子化）；[] = 用户主动清空（不再种子化）
     categories: null,
@@ -1431,6 +1483,102 @@ function getDefaultSettings() {
 function mirrorKey(base) {
   return base + ':' + (currentUser || 'anon');
 }
+
+// 全站统一按这个币种结算/展示。
+// 注意：settings.budgetCurrency 是「预算金额本身记在哪个币种」，两者可以不同——
+// 切结算币种时不动预算数值，只在显示时按汇率换算，避免来回切换把预算越换越偏。
+function displayCur() {
+  const s = currentSettings || {};
+  if (s.displayCurrency) return s.displayCurrency;
+  try {
+    const m = localStorage.getItem(mirrorKey(STORAGE_DISPLAY_CURRENCY));
+    if (m) return m;
+  } catch {}
+  return s.budgetCurrency || 'HKD';
+}
+
+// 把当前设置写进本机缓存。离线模式下 getUserData() 会直接用缓存重建 currentSettings，
+// 不先落缓存的话，刚改的东西会在下一次 refreshAll 被旧值覆盖。
+function persistSettingsToCache() {
+  try {
+    if (!currentSettings) return;
+    const c = readBillsCache();
+    writeBillsCache(c.bills, currentSettings);
+  } catch (e) { console.warn('settings 落缓存失败', e); }
+}
+
+// 预算金额（记在 budgetCurrency 里）换算到当前结算币种
+function budgetInDisplay(settings) {
+  const target = displayCur();
+  const base = (settings && settings.budgetCurrency) || target;
+  const raw = (settings && settings.monthlyBudget) || 0;
+  if (!raw) return 0;
+  if (base === target) return raw;
+  return convert(raw, base, target, rateData);
+}
+
+// ==================== 结算币种切换 ====================
+function renderCurrencyUI() {
+  const el = $('navCurrencyLabel');
+  if (el) el.textContent = currencySymbol(displayCur());
+  const btn = $('navCurrencyBtn');
+  if (btn) btn.title = '当前结算币种：' + displayCur() + '（点击切换）';
+}
+
+function renderCurrencyMenu() {
+  const m = $('curMenu');
+  if (!m) return;
+  const cur = displayCur();
+  m.innerHTML = CURRENCIES.map(c => `
+    <button class="cur-item${c === cur ? ' active' : ''}" onclick="pickCurrency('${c}')">
+      <span class="sym">${currencySymbol(c)}</span><span class="code">${c}</span>
+    </button>`).join('');
+}
+
+function toggleCurrencyMenu(e) {
+  if (e) e.stopPropagation();
+  const m = $('curMenu');
+  if (!m) return;
+  if (m.style.display !== 'none') { m.style.display = 'none'; return; }
+  renderCurrencyMenu();
+  m.style.display = 'grid';
+}
+
+function pickCurrency(code) {
+  const m = $('curMenu');
+  if (m) m.style.display = 'none';
+  if (code !== displayCur()) setDisplayCurrency(code);
+}
+
+// 切换全站结算币种：只改 displayCurrency 和记账默认币种，
+// 预算数值保持原样（记在 budgetCurrency 里），显示时按汇率换算。
+async function setDisplayCurrency(code) {
+  if (!CURRENCIES.includes(code)) return;
+  if (!currentSettings) currentSettings = getDefaultSettings();
+
+  currentSettings.displayCurrency = code;
+  currentSettings.defaultCurrency = code;          // 记账表单的默认币种跟着变
+  try { localStorage.setItem(mirrorKey(STORAGE_DISPLAY_CURRENCY), code); } catch {}
+  persistSettingsToCache();                        // 先落缓存，再做 refreshAll
+
+  renderCurrencyUI();
+  populateCurrencySelect($('addCurrency'), code);
+  refreshAll();
+  toast('结算币种已切换为 ' + currencySymbol(code) + ' ' + code);
+
+  if (!offlineMode) {
+    const ok = await saveSettingsToCloud(currentSettings);
+    if (ok === false) toast('⚠️ 已在本机生效，但没能同步到云端');
+  } else {
+    markSettingsDirty();
+  }
+}
+
+// 点空白处收起币种菜单
+document.addEventListener('click', () => {
+  const m = $('curMenu');
+  if (m && m.style.display !== 'none') m.style.display = 'none';
+});
 
 // ==================== USERNAME ⇄ AUTH EMAIL ====================
 // Supabase Auth 只接受邮箱格式，所以界面上让用户填「用户名」，API 层补一个本地域名。
@@ -1711,40 +1859,57 @@ async function saveSettingsToCloud(settingsData) {
   try {
     localStorage.setItem(mirrorKey(STORAGE_CATEGORY_MIRROR), JSON.stringify(settingsData.categories || []));
     localStorage.setItem(mirrorKey(STORAGE_NOTE_MIRROR), settingsData.note || '');
+    if (settingsData.displayCurrency) {
+      localStorage.setItem(mirrorKey(STORAGE_DISPLAY_CURRENCY), settingsData.displayCurrency);
+    }
   } catch {}
+
+  // 同步写进账单缓存，离线模式下刷新时不会被旧设置覆盖
+  persistSettingsToCache();
 
   try {
     const { data: { user } } = await sb.auth.getUser();
     if (!user) return false;
 
-    const base = {
+    const payload = {
       user_id: user.id,
       default_currency: settingsData.defaultCurrency,
       monthly_budget: settingsData.monthlyBudget,
       budget_currency: settingsData.budgetCurrency,
       display_currencies: JSON.stringify(settingsData.displayCurrencies),
-    };
-    const extended = {
-      ...base,
       custom_categories: JSON.stringify(settingsData.categories || []),
       dashboard_note: settingsData.note || '',
+      display_currency: settingsData.displayCurrency || '',
     };
 
-    let { error } = await sb.from('user_settings').upsert(extended, { onConflict: 'user_id' });
+    // 缺列时只剔除报错提到的那一列再重试。
+    // （以前是一路退回只有四个字段的 base，会连带把分类和便签也丢掉。）
+    let dropped = [];
+    let { error } = await sb.from('user_settings').upsert(payload, { onConflict: 'user_id' });
+    for (let i = 0; i < 4 && error; i++) {
+      const msg = String(error.message || '');
+      const m = /column\s+(?:[a-z_]+\.)?"?([a-z_]+)"?\s/i.exec(msg)
+             || /Could not find the '([a-z_]+)' column/i.exec(msg);
+      const col = m && m[1];
+      if (!col || col === 'user_id' || !(col in payload)) break;
+      console.warn('user_settings 缺少列，本次跳过：', col);
+      dropped.push(col);
+      delete payload[col];
+      ({ error } = await sb.from('user_settings').upsert(payload, { onConflict: 'user_id' }));
+    }
 
-    // 新列不存在时（Supabase 报 schema cache / column 错误），退回只写原有的四个字段
-    if (error && /custom_categories|dashboard_note|schema cache|column/i.test(error.message || '')) {
-      const retry = await sb.from('user_settings').upsert(base, { onConflict: 'user_id' });
-      if (retry.error) { console.error('Save settings error:', retry.error); return false; }
-      console.warn('custom_categories / dashboard_note 列不存在，已降级为仅本机保存');
+    if (error) { console.error('Save settings error:', error); return false; }
+
+    if (dropped.length) {
+      const label = dropped.includes('display_currency') ? '结算币种' : '部分设置';
       if (!window.__localOnlyWarned) {
         window.__localOnlyWarned = true;
-        toast('ℹ️ 分类和便签暂时只保存在本机（数据库还没加列）');
+        toast(`ℹ️ ${label}暂时只保存在本机（数据库还没加列）`);
       }
+      console.warn('以下列不存在，已降级为仅本机保存：', dropped.join(', '));
       clearSettingsDirty();
       return 'local';
     }
-    if (error) { console.error('Save settings error:', error); return false; }
     clearSettingsDirty();
     return true;
   } catch (e) {
@@ -2027,6 +2192,7 @@ async function showDashboard() {
 }
 
 async function refreshAll() {
+  renderCurrencyUI();
   // 在账单分析页时 dashboard 是隐藏的，这里只刷新分析结果，避免访问不存在的元素
   if (!$('dashboard') || $('dashboard').style.display === 'none') {
     if (typeof renderBillAnalysis === 'function') renderBillAnalysis();
@@ -2057,11 +2223,11 @@ async function refreshAll() {
   // Calculate monthly spending for budget (always this month regardless of view)
   const monthBills = bills.filter(b => b.date.startsWith(thisMonth));
   const monthTotal = monthBills.reduce((sum, b) => {
-    return sum + convert(b.amount, b.currency, settings.budgetCurrency, rateData);
+    return sum + convert(b.amount, b.currency, displayCur(), rateData);
   }, 0);
 
   // Nav total
-  $('navMonthTotal').textContent = formatCurrency(monthTotal, settings.budgetCurrency);
+  $('navMonthTotal').textContent = formatCurrency(monthTotal, displayCur());
 
   // Budget
   updateBudgetUI(monthTotal, settings, monthBills);
@@ -2257,8 +2423,9 @@ async function toggleCurrency(currency, show) {
 }
 
 function updateBudgetUI(monthTotal, settings, monthBills) {
-  const budget = settings.monthlyBudget || 0;
-  const currency = settings.budgetCurrency;
+  const currency = displayCur();
+  // 预算数值记在 budgetCurrency 里，这里换算到当前结算币种再比较
+  const budget = budgetInDisplay(settings);
   const bar = $('budgetBar');
   if (budget <= 0) {
     $('budgetText').textContent = `本月已花 ${formatCurrency(monthTotal, currency)} · 预算未设置`;
@@ -2352,6 +2519,8 @@ async function saveBudget() {
   if (val < 0) { toast('⚠️ 预算不能为负数'); return; }
   if (!currentSettings) currentSettings = getDefaultSettings();
   currentSettings.monthlyBudget = val;
+  // 用户看到的输入框是按当前结算币种显示的，所以预算就记在这个币种下
+  currentSettings.budgetCurrency = displayCur();
   await saveSettingsToCloud(currentSettings);
   cancelEditBudget();
   refreshAll();
@@ -2370,7 +2539,7 @@ function updateChart(monthBills, settings) {
   for (const b of monthBills) {
     const name = resolveCategory(b).display;
     if (!name) continue;
-    totals[name] = (totals[name] || 0) + convert(b.amount, b.currency, settings.budgetCurrency, rateData);
+    totals[name] = (totals[name] || 0) + convert(b.amount, b.currency, displayCur(), rateData);
   }
 
   const items = Object.entries(totals)
@@ -2381,7 +2550,7 @@ function updateChart(monthBills, settings) {
   const total = items.reduce((s, it) => s + it.amount, 0);
 
   const totalEl = $('chartTotal');
-  if (totalEl) totalEl.textContent = items.length ? formatCurrency(total, settings.budgetCurrency) : '';
+  if (totalEl) totalEl.textContent = items.length ? formatCurrency(total, displayCur()) : '';
 
   // Destroy previous chart
   if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
@@ -2397,7 +2566,7 @@ function updateChart(monthBills, settings) {
 
   // If Chart.js not loaded yet, show text summary and retry
   if (typeof Chart === 'undefined') {
-    $('categoryLegend').innerHTML = buildLegendHTML(items, total, settings.budgetCurrency);
+    $('categoryLegend').innerHTML = buildLegendHTML(items, total, displayCur());
     loadChartJs().then(ok => { if (ok) refreshAll(); });
     return;
   }
@@ -2429,7 +2598,7 @@ function updateChart(monthBills, settings) {
               const item = items[ctx.dataIndex];
               const name = item ? item.name : ctx.label;
               const pct = total > 0 ? (ctx.raw / total * 100).toFixed(1) : 0;
-              return ' ' + name + ': ' + formatCurrency(ctx.raw, settings.budgetCurrency) + '  (' + pct + '%)';
+              return ' ' + name + ': ' + formatCurrency(ctx.raw, displayCur()) + '  (' + pct + '%)';
             }
           }
         }
@@ -2440,7 +2609,7 @@ function updateChart(monthBills, settings) {
   });
 
   // Legend
-  $('categoryLegend').innerHTML = buildLegendHTML(items, total, settings.budgetCurrency);
+  $('categoryLegend').innerHTML = buildLegendHTML(items, total, displayCur());
 }
 
 // 图例：按金额降序的分类列表（Chart.js 未加载时也走此函数）
@@ -2475,7 +2644,7 @@ function updateBillList(bills, settings) {
   for (const b of sorted) {
     const res = resolveCategory(b);
     const dotColor = resolveColor(res.display);
-    const converted = convert(b.amount, b.currency, settings.budgetCurrency, rateData);
+    const converted = convert(b.amount, b.currency, displayCur(), rateData);
     html += `
       <div class="bill-item">
         <div class="bill-left">
@@ -2488,7 +2657,7 @@ function updateBillList(bills, settings) {
         <div class="bill-right">
           <div class="bill-amount">
             <div class="original">${CURRENCY_EMOJI[b.currency] || ''} ${b.amount.toFixed(2)}</div>
-            ${b.currency !== settings.budgetCurrency ? `<div class="converted">≈ ${formatCurrency(converted, settings.budgetCurrency)}</div>` : ''}
+            ${b.currency !== displayCur() ? `<div class="converted">≈ ${formatCurrency(converted, displayCur())}</div>` : ''}
           </div>
           <button class="bill-delete" title="删除" onclick="deleteBill('${b.id}')">🗑️</button>
         </div>
@@ -2882,7 +3051,9 @@ async function saveSettings() {
   // Save currency settings
   if (!currentSettings) currentSettings = getDefaultSettings();
   currentSettings.defaultCurrency = currency;
-  currentSettings.budgetCurrency = currency;
+  currentSettings.displayCurrency = currency;
+  // 不再改 budgetCurrency：预算金额记在它自己的币种里，切换结算币种时只换算显示，
+  // 否则从港元切到人民币会把 11500 这个数字原样当成 11500 人民币。
   await saveSettingsToCloud(currentSettings);
 
   closeSettings();
@@ -3073,7 +3244,7 @@ async function getFilteredBills() {
 
 async function renderBillAnalysis() {
   const { bills, settings } = await getFilteredBills();
-  const currency = settings.budgetCurrency;
+  const currency = displayCur();
 
   // Stats
   const totalSpent = bills.reduce((s, b) => s + convert(b.amount, b.currency, currency, rateData), 0);
