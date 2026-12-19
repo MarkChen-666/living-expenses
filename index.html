@@ -1179,10 +1179,15 @@ function resolveCategory(bill) {
   return { category, subcategory, display: subcategory || category };
 }
 
-const APP_VERSION = '3.6.0'; // 更新时递增，用于确认浏览器加载的是最新版本
+const APP_VERSION = '3.6.1'; // 更新时递增，用于确认浏览器加载的是最新版本
 
 // 更新通告：每次发版在数组最前面加一条，version 必须与 APP_VERSION 一致
 const CHANGELOG = [
+  { version: '3.6.1', date: '2026-12-19', items: [
+    '修复回到有网环境并登录后，离线账目不会自动补传、顶部一直挂着「N 条待同步」',
+    '有依赖待同步时横幅可点击，手动触发补传',
+    '修复无登录会话时把空结果当成「真的没有账单」，可能清掉本机缓存',
+  ]},
   { version: '3.6.0', date: '2026-12-13', items: [
     '导航栏新增结算币种按钮，全站金额按所选币种换算显示',
     '切换币种不会改动预算数字，只按汇率换算显示，来回切也不会越换越偏',
@@ -1406,6 +1411,19 @@ function setCurrentUser(u) { localStorage.setItem(STORAGE_CURRENT, u); }
 async function getUserData() {
   // 已确认处于本地模式时不再请求后端，直接用缓存，避免每次刷新都等超时
   if (offlineMode) {
+    const cached = readBillsCache();
+    return {
+      bills: cached.bills,
+      settings: cached.settings || getDefaultSettings(),
+      offline: true,
+    };
+  }
+
+  // 没有有效会话时，查询会以 anon 身份执行，RLS 直接返回空数组（HTTP 200，不算 error）。
+  // 那不是「真的没有账单」，不能拿空结果覆盖本机缓存。
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) {
+    offlineMode = true;
     const cached = readBillsCache();
     return {
       bills: cached.bills,
@@ -2155,6 +2173,7 @@ async function showDashboard() {
     console.log('Auto-refreshing exchange rates...');
     // 本地模式下每个周期静默试一次重连，回到有网的环境能自动恢复
     if (offlineMode) await tryReconnect();
+    else if (readOfflineQueue().length) flushOfflineQueue();   // 兜底：队列非空就再试一次
     rateData = await fetchRates(true);
     updateRateUI();
     refreshAll();
@@ -2189,6 +2208,9 @@ async function showDashboard() {
   const mf = $('billMonthFilter');
   if (mf) mf.value = '__this_month__';
   refreshAll();
+
+  // 回到有网的环境并正常登录后，把之前攒下的离线账目补传
+  if (!offlineMode) flushOfflineQueue();
 }
 
 async function refreshAll() {
@@ -2302,13 +2324,23 @@ function updateOfflineBanner() {
   if (offlineMode) parts.push('📴 本地模式');
   else if (!navigator.onLine) parts.push('📴 离线模式');
   if (pending) parts.push(`${pending} 条待同步`);
-  if (offline) parts.push('点击重试');
+  if (offline || pending) parts.push('点击同步');
   const txt = $('offlineText');
   if (txt) txt.textContent = parts.join(' · ');
   el.style.display = '';
-  el.style.cursor = offline ? 'pointer' : '';
-  el.title = offline ? '点击重新连接服务器' : '';
-  el.onclick = offline ? retryConnection : null;
+  // 挂着待同步时也要能点——不然网络恢复了但队列还在，没有任何入口能手动补传
+  el.style.cursor = 'pointer';
+  el.title = offline ? '点击重新连接服务器' : '点击立即同步';
+  el.onclick = offline ? retryConnection : retryPendingSync;
+}
+
+// 网络正常但队列里还有待同步的记录：手动点一下补传
+async function retryPendingSync() {
+  if (offlineMode) return retryConnection();
+  if (!readOfflineQueue().length) { updateOfflineBanner(); return; }
+  toast('正在同步…');
+  await flushOfflineQueue();
+  updateOfflineBanner();
 }
 
 window.addEventListener('online', () => {
